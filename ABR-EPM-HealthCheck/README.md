@@ -11,7 +11,14 @@ A read-only PowerShell health check for Windows endpoints running [Admin By Requ
 Copy `ABR-EPM-HealthCheck.ps1` to the endpoint and run it **as the signed-in end user, in a normal (non-elevated) PowerShell**. That's what lets it judge the user's rights correctly.
 
 ```powershell
+Unblock-File .\ABR-EPM-HealthCheck.ps1
 powershell -ExecutionPolicy Bypass -File .\ABR-EPM-HealthCheck.ps1
+```
+
+Before you run it, check that the file matches the SHA256 published with the [release](../../../releases):
+
+```powershell
+Get-FileHash .\ABR-EPM-HealthCheck.ps1 -Algorithm SHA256
 ```
 
 As a standard user, a few items show as INFO instead of PASS (for example, ABR protects its own files, so they can't be read). That's expected. An admin can re-run the script elevated to verify those items; the local-admin check is skipped in an elevated run.
@@ -28,8 +35,19 @@ As a standard user, a few items show as INFO instead of PASS (for example, ABR p
 | `-ApiBase <url>` | ABR API prefix. Default `https://dc1api.adminbyrequest.com` (EU). US: `https://dc2api.adminbyrequest.com`. |
 | `-StaleDays <n>` | Warn if the device hasn't reported to the portal in more than N days. Default 7. |
 | `-MinAbrVersion <v>` | Lowest ABR for Windows version you support. Default `8.4.2.0`. |
-| `-AsJson` | Print the results as JSON (for another tool to consume). |
-| `-OutFile <path>` | Also save the report (text, or JSON with `-AsJson`) to a file. |
+| `-OutputFormat <f>` | `Text` (default), `Json` or `Csv`. Json and Csv give one row per check with the computer name, so an RMM can collect them from many endpoints and filter on `Status`. |
+| `-AsJson` | Same as `-OutputFormat Json` (kept for older scripts). |
+| `-OutFile <path>` | Also save the report to a file, in the chosen format. |
+
+### Exit codes
+
+| Code | Meaning |
+|------|---------|
+| `0` | HEALTHY: no WARN or FAIL |
+| `1` | NEEDS ATTENTION: at least one WARN |
+| `2` | UNHEALTHY: at least one FAIL |
+
+So an RMM job can flag failing endpoints without reading the output.
 
 Only use `-IncludeSRA` / `-IncludeWAM` on endpoints that have those add-ons, or those checks will warn.
 
@@ -79,12 +97,12 @@ To check the user's rights correctly and also use the API, run the script twice:
 - Whether the portal sees the user as admin
 - Domain or privileged groups in local Administrators (WARN); the default Entra admin roles are shown as INFO
 
-Group checks use well-known SIDs, so they work on Windows in any language.
+Group checks use well-known SIDs, services are matched by service name, and the proxy is read from the registry, so the checks work on Windows in any language.
 
 ## Sample output
 
 ```text
-=== ABR EPM Endpoint Health Check ===  2026-11-25 10:42  on WIN-ENDPOINT-01
+=== ABR EPM Endpoint Health Check v2.2 ===  2026-11-25 10:42  on WIN-ENDPOINT-01
 
 [PASS] ABR version (8.5.1.0)                  Installed.
 [PASS] ABR elevation driver loaded            ABRNetFilter, ABRProcessMonitor
@@ -96,7 +114,7 @@ Group checks use well-known SIDs, so they work on Windows in any language.
 [WARN] No pending reboot                      A reboot is pending (ABR driver may not be fully loaded ...).
         -> FIX: Reboot the endpoint.
 
-Summary: PASS=14  INFO=5  WARN=1   =>  NEEDS ATTENTION
+Summary: PASS=14  INFO=5  WARN=1   =>  NEEDS ATTENTION   (exit code 1)
 ```
 
 ## Requirements

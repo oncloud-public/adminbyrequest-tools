@@ -1,6 +1,6 @@
 <#
 =====================================================================
- Admin By Request (ABR) - Endpoint Health Check   (Windows)   v2.1
+ Admin By Request (ABR) - Endpoint Health Check   (Windows)   v2.2
 =====================================================================
  Copyright (c) 2026 OnCloud Ltd. MIT License (see LICENSE in the repo root).
  https://github.com/oncloud-public/adminbyrequest-tools
@@ -20,8 +20,10 @@
    Run as the END USER (not elevated) to judge their rights correctly:
      powershell -ExecutionPolicy Bypass -File .\ABR-EPM-HealthCheck.ps1
    Options:
-     -AsJson            Emit results as JSON (for a tool to consume)
-     -OutFile <path>    Also save a text/JSON report to a file
+     -OutputFormat <f>  Text (default), Json or Csv. Json/Csv print one row per
+                        check with the computer name, for an RMM to collect.
+     -AsJson            Same as -OutputFormat Json (kept for older scripts)
+     -OutFile <path>    Also save the report to a file (in the chosen format)
      -IncludeSRA        Also run Secure Remote Access checks (MQTT/tunnel/RDP)
      -IncludeWAM        Also run Web Access Management checks
      -UseApi            Also cross-check THIS device against the ABR portal
@@ -34,6 +36,8 @@
      -MinAbrVersion <v> Lowest ABR for Windows version you support (default 8.4.2.0)
    SRA/WAM are optional add-ons - only enable those checks for customers
    who have them, or they will WARN on endpoints that don't run them.
+   EXIT CODES (for RMM / scripts):
+     0 = HEALTHY (no WARN or FAIL)   1 = NEEDS ATTENTION (WARN)   2 = UNHEALTHY (FAIL)
    Single-device only: everything is read from / about THIS endpoint.
    A few checks (some registry values) are richer when elevated; the
    script still runs and degrades gracefully as a standard user.
@@ -42,7 +46,8 @@
 
 [CmdletBinding()]
 param(
-    [switch]$AsJson,
+    [ValidateSet('Text','Json','Csv')][string]$OutputFormat = 'Text',
+    [switch]$AsJson,                                      # = -OutputFormat Json
     [string]$OutFile,
     [switch]$IncludeSRA,
     [switch]$IncludeWAM,
@@ -54,6 +59,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($AsJson) { $OutputFormat = 'Json' }
 $results = New-Object System.Collections.Generic.List[object]
 
 function Add-Result {
@@ -65,6 +71,7 @@ function Add-Result {
         [string]$Fix = ''
     )
     $results.Add([pscustomobject]@{
+        Computer = $env:COMPUTERNAME
         Id     = $Id
         Check  = $Name
         Status = $Status
@@ -306,7 +313,11 @@ try {
             if (-not (Test-Path -LiteralPath $f -ErrorAction Stop)) { $missing += $leaf; continue }
             if ((Get-AuthenticodeSignature -LiteralPath $f -ErrorAction Stop).Status -ne 'Valid') { $unsigned += $leaf }
         } catch [System.UnauthorizedAccessException] { $denied += $leaf }
-          catch { if ($_.Exception.Message -match 'denied') { $denied += $leaf } else { throw } }
+          catch {
+            # Match on the error type, not the message text (messages are translated on non-English Windows).
+            if ($_.Exception -is [System.UnauthorizedAccessException] -or $_.CategoryInfo.Category -eq 'PermissionDenied' -or
+                $_.FullyQualifiedErrorId -match 'UnauthorizedAccess') { $denied += $leaf } else { throw }
+          }
     }
     if ($missing) {
         Add-Result 'files' 'ABR core files present' 'FAIL' ("Missing: " + ($missing -join ', ') + " (possible AV quarantine).") 'Restore from AV quarantine + add ABR exclusions; repair/reinstall the agent if the install is corrupted.'
@@ -428,9 +439,16 @@ if ($IncludeSRA) {
         else { Add-Result 'SRA' 'Version supports Remote Support' 'PASS' "$($script:AbrVersion) (needs >= 8.4.0 b31936)." }
     }
     try {
-        $px = ((netsh winhttp show proxy) 2>$null | Out-String).Trim()
-        if ($px -match 'Direct access|no proxy|no proxy server') { Add-Result 'SRA' 'No WinHTTP decrypt proxy' 'PASS' 'Direct access.' }
-        else { Add-Result 'SRA' 'WinHTTP proxy present' 'WARN' ($px -replace '\s+',' ') 'A decrypting proxy breaks MQTT/TLS to ABR; exclude *.azure-devices.net / *.argotunnel.com from TLS-decrypt.' }
+        # Read the WinHTTP setting from the registry, not the netsh text (netsh output is translated).
+        # WinHttpSettings: bytes 8-11 = flags (bit 2 = named proxy), 12-15 = proxy string length, then the string.
+        $whs = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Connections' -Name 'WinHttpSettings' -ErrorAction SilentlyContinue).WinHttpSettings
+        $px = $null
+        if ($whs -and $whs.Length -ge 16 -and ($whs[8] -band 2)) {
+            $plen = [BitConverter]::ToInt32($whs, 12)
+            if ($plen -gt 0 -and (16 + $plen) -le $whs.Length) { $px = [Text.Encoding]::ASCII.GetString($whs, 16, $plen) }
+        }
+        if (-not $px) { Add-Result 'SRA' 'No WinHTTP decrypt proxy' 'PASS' 'Direct access.' }
+        else { Add-Result 'SRA' 'WinHTTP proxy present' 'WARN' "Proxy: $px" 'A decrypting proxy breaks MQTT/TLS to ABR; exclude *.azure-devices.net / *.argotunnel.com from TLS-decrypt.' }
     } catch { Add-Result 'SRA' 'WinHTTP proxy' 'INFO' 'Could not read proxy.' }
 }
 
@@ -531,16 +549,28 @@ if (-not $IsAdmin) {
     Add-Result 'env' 'Elevation' 'INFO' 'Running as a standard user - a few registry checks are limited.'
 }
 
-if ($AsJson) {
-    $json = $results | ConvertTo-Json -Depth 4
+$sum  = $results | Group-Object Status | ForEach-Object { "$($_.Name)=$($_.Count)" }
+$fail = @($results | Where-Object Status -eq 'FAIL').Count
+$warn = @($results | Where-Object Status -eq 'WARN').Count
+if ($fail)     { $verdict = 'UNHEALTHY';       $vc = 'Red';    $exitCode = 2 }
+elseif ($warn) { $verdict = 'NEEDS ATTENTION'; $vc = 'Yellow'; $exitCode = 1 }
+else           { $verdict = 'HEALTHY';         $vc = 'Green';  $exitCode = 0 }
+
+if ($OutputFormat -eq 'Json') {
+    $json = ConvertTo-Json -InputObject $results.ToArray() -Depth 4
     if ($OutFile) { $json | Out-File -FilePath $OutFile -Encoding UTF8 }
     $json
-    return
+    exit $exitCode
+}
+if ($OutputFormat -eq 'Csv') {
+    if ($OutFile) { $results | Export-Csv -Path $OutFile -NoTypeInformation -Encoding UTF8 }
+    $results | ConvertTo-Csv -NoTypeInformation
+    exit $exitCode
 }
 
 $colors = @{ PASS='Green'; WARN='Yellow'; FAIL='Red'; INFO='Gray' }
 Write-Host ""
-Write-Host "=== ABR EPM Endpoint Health Check ===  $(Get-Date -Format 'yyyy-MM-dd HH:mm')  on $env:COMPUTERNAME" -ForegroundColor Cyan
+Write-Host "=== ABR EPM Endpoint Health Check v2.2 ===  $(Get-Date -Format 'yyyy-MM-dd HH:mm')  on $env:COMPUTERNAME" -ForegroundColor Cyan
 Write-Host ""
 foreach ($r in $results) {
     $tag = '[{0}]' -f $r.Status
@@ -549,18 +579,13 @@ foreach ($r in $results) {
     if ($r.Fix -and $r.Status -in 'FAIL','WARN') { Write-Host ("        -> FIX: {0}" -f $r.Fix) -ForegroundColor DarkGray }
 }
 Write-Host ""
-$sum  = $results | Group-Object Status | ForEach-Object { "$($_.Name)=$($_.Count)" }
-$fail = @($results | Where-Object Status -eq 'FAIL').Count
-$warn = @($results | Where-Object Status -eq 'WARN').Count
-if ($fail)     { $verdict = 'UNHEALTHY';       $vc = 'Red' }
-elseif ($warn) { $verdict = 'NEEDS ATTENTION'; $vc = 'Yellow' }
-else           { $verdict = 'HEALTHY';         $vc = 'Green' }
-Write-Host ("Summary: {0}   =>  {1}" -f ($sum -join '  '), $verdict) -ForegroundColor $vc
+Write-Host ("Summary: {0}   =>  {1}   (exit code {2})" -f ($sum -join '  '), $verdict, $exitCode) -ForegroundColor $vc
 Write-Host ""
 
 if ($OutFile) {
     $lines = $results | ForEach-Object { "[{0}] {1} | {2} | {3}" -f $_.Status, $_.Check, $_.Detail, $_.Fix }
-    @("ABR EPM Endpoint Health Check  $(Get-Date -Format 'u')  $env:COMPUTERNAME","") + $lines +
+    @("ABR EPM Endpoint Health Check v2.2  $(Get-Date -Format 'u')  $env:COMPUTERNAME","") + $lines +
       @("", "Summary: $($sum -join '  ')  => $verdict") | Out-File -FilePath $OutFile -Encoding UTF8
     Write-Host "Saved report to $OutFile" -ForegroundColor Cyan
 }
+exit $exitCode
