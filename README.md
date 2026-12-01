@@ -12,6 +12,7 @@ Each tool lives in its own folder, with its own README covering what it does, wh
 |------|--------------|
 | [ABR EPM Endpoint Health Check](ABR-EPM-HealthCheck/) | Read-only PowerShell check for a Windows endpoint running ABR EPM: agent, driver, local admin rights, EDR conflicts, portal connectivity, and optional SRA / WAM / portal cross-checks. |
 | [ABR Approvals for Teams](ABR-Teams-Approvals/) | For MSPs, resellers and organizations with several ABR tenants: approve or deny requests from all tenants on Teams cards, with a channel and an approver group per tenant, a decision log, and Deploy to Azure. Preview. |
+| [ABR Seat Reclaim](ABR-Seat-Reclaim/) | License-aware cleanup. Reads workstation/server seat usage from the tenant and, only when a pool is near its limit, frees just enough seats by removing the oldest genuinely-offline devices — confirmed against the Events and Audit log first. Read-only PowerShell by default. |
 
 ## Before you run a tool
 
